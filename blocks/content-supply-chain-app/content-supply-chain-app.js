@@ -12,6 +12,10 @@ function isValidAddress(value) {
   return /^0x[a-fA-F0-9]{40}$/.test(String(value || '').trim());
 }
 
+function isPayableAddress(value) {
+  return isValidAddress(value) && !/^0x0{40}$/i.test(String(value).trim());
+}
+
 function buildUrl(base, path) {
   const cleanBase = String(base || '').replace(/\/+$/, '');
   const cleanPath = String(path || '').replace(/^\/+/, '');
@@ -34,11 +38,21 @@ function inferNetworkName(config) {
   return 'unknown';
 }
 
+// How the validator settles payment, from /v1/blockchain/config: 'chain' is paid on chain,
+// 'simulated' (mock) is never paid, and 'unknown' (config unreadable or silent) refuses to pay.
+function settlementOf(config) {
+  if (!config) return 'unknown';
+  if (config.settlement === 'simulated' || config.requiresMetaMask === false
+    || String(config.mode || '').toLowerCase() === 'mock') return 'simulated';
+  if (config.settlement === 'chain' || config.requiresMetaMask === true) return 'chain';
+  return 'unknown';
+}
+
 function etherscanTxUrl(network, txHash) {
   if (!/^0x[a-fA-F0-9]{64}$/.test(String(txHash || ''))) return null;
   if (network === 'sepolia') return `https://sepolia.etherscan.io/tx/${txHash}`;
   if (network === 'mainnet') return `https://etherscan.io/tx/${txHash}`;
-  return `https://etherscan.io/tx/${txHash}`;
+  return null;
 }
 
 function shortAddress(address) {
@@ -1353,11 +1367,6 @@ export function bootContentSupplyChainRuntime(root = document) {
     }
 
     const override = (els.paymentRecipientOverride.value || '').trim();
-    if (override) {
-      state.discoveredPaymentTarget = override;
-      return;
-    }
-
     try {
       const res = await fetch(`${getValidatorBase()}/v1/blockchain/config`);
       if (!res.ok) throw new Error(`config ${res.status}`);
@@ -1366,16 +1375,15 @@ export function bootContentSupplyChainRuntime(root = document) {
       state.blockchainConfig = root;
       const net = inferNetworkName(root);
       state.expectedChainId = expectedChainIdForNetwork(net);
-      if (els.networkPill) els.networkPill.textContent = net === 'unknown' ? 'unknown network' : net;
-      const candidatePairs = [
-        root?.paymentRecipient,
-        root?.clusterWalletAddress,
-        root?.walletAddress,
-        root?.contractAddress,
-      ];
-      const hit = candidatePairs.find((value) => value && String(value).startsWith('0x'));
-      state.discoveredPaymentTarget = hit || null;
-      if (els.linkPill) els.linkPill.textContent = hit ? 'active' : 'partial';
+      const simulated = settlementOf(root) === 'simulated';
+      let networkLabel = net === 'unknown' ? 'unknown network' : net;
+      if (simulated) networkLabel = 'mock (simulated payments)';
+      if (els.networkPill) els.networkPill.textContent = networkLabel;
+      // A contract address is not a transfer recipient, and simulated settlement pays nobody.
+      const candidates = [root?.paymentRecipient, root?.clusterWalletAddress, root?.walletAddress];
+      const hit = candidates.find((value) => isPayableAddress(value));
+      state.discoveredPaymentTarget = simulated ? null : (override || hit || null);
+      if (els.linkPill) els.linkPill.textContent = simulated || state.discoveredPaymentTarget ? 'active' : 'partial';
     } catch (e) {
       state.blockchainConfig = null;
       state.expectedChainId = null;
@@ -1664,38 +1672,51 @@ export function bootContentSupplyChainRuntime(root = document) {
     state.ipfsMode = (els.ipfsMode?.value || 'validator').trim().toLowerCase() === 'client' ? 'client' : 'validator';
     const paymentTier = resolveWritePaymentTier(state.ipfsMode);
 
-    const paymentRecipient = getPaymentRecipient();
-    if (!paymentRecipient || !paymentRecipient.startsWith('0x')) {
-      throw new Error('Payment recipient unavailable. Set override in Developer Settings.');
+    const settlement = settlementOf(state.blockchainConfig);
+    if (settlement === 'unknown') {
+      throw new Error('Cannot read the validator settlement mode (/v1/blockchain/config); '
+        + 'refusing to send a payment.');
     }
+    let paymentRecipient = null;
+    if (settlement === 'simulated') {
+      // Mock validators simulate payment: nothing is sent, and the proposal id stands in for
+      // the transaction hash.
+      paymentTx = proposalId;
+      appendFeed('payment simulated by the validator (mock mode): no transaction sent', 'info');
+    } else {
+      paymentRecipient = getPaymentRecipient();
+      if (!isPayableAddress(paymentRecipient)) {
+        throw new Error('Payment recipient unavailable. Set override in Developer Settings.');
+      }
 
-    const paymentValueHex = toHexQuantity(state.latestQuote.totalFeeWei);
-    const transferDraft = {
-      from: wallet,
-      to: paymentRecipient,
-      value: paymentValueHex,
-    };
+      const paymentValueHex = toHexQuantity(state.latestQuote.totalFeeWei);
+      const transferDraft = {
+        from: wallet,
+        to: paymentRecipient,
+        value: paymentValueHex,
+      };
 
-    // Avoid wallet/provider defaults exceeding local chain gas caps.
-    const MAX_TX_GAS = 16777215n;
-    let txGas = 21000n;
-    try {
-      const estimated = await window.ethereum.request({
-        method: 'eth_estimateGas',
-        params: [transferDraft],
+      // Avoid wallet/provider defaults exceeding local chain gas caps.
+      const MAX_TX_GAS = 16777215n;
+      let txGas = 21000n;
+      try {
+        const estimated = await window.ethereum.request({
+          method: 'eth_estimateGas',
+          params: [transferDraft],
+        });
+        const estimate = BigInt(String(estimated || '0x5208'));
+        const buffered = (estimate * 12n) / 10n;
+        txGas = buffered > MAX_TX_GAS ? MAX_TX_GAS : buffered;
+        if (txGas < 21000n) txGas = 21000n;
+      } catch (_estimateError) {
+        txGas = 21000n;
+      }
+
+      paymentTx = await window.ethereum.request({
+        method: 'eth_sendTransaction',
+        params: [{ ...transferDraft, gas: toHexQuantity(txGas) }],
       });
-      const estimate = BigInt(String(estimated || '0x5208'));
-      const buffered = (estimate * 12n) / 10n;
-      txGas = buffered > MAX_TX_GAS ? MAX_TX_GAS : buffered;
-      if (txGas < 21000n) txGas = 21000n;
-    } catch (_estimateError) {
-      txGas = 21000n;
     }
-
-    paymentTx = await window.ethereum.request({
-      method: 'eth_sendTransaction',
-      params: [{ ...transferDraft, gas: toHexQuantity(txGas) }],
-    });
 
     const message = JSON.stringify({
       proposalId,
