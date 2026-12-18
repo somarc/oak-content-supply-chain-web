@@ -13,6 +13,16 @@ import {
   loadCSS,
 } from './aem.js';
 
+/* Authoring signal, decided before any decoration: DA Canvas opens pages with ?quick-edit. */
+const params = new URLSearchParams(window.location.search);
+const QUICK_EDIT = params.has('quick-edit');
+if (QUICK_EDIT) document.documentElement.setAttribute('quick-edit', '');
+
+/** True inside DA Canvas / quick-edit. Gate interaction with it, never content. */
+export function isAuthoring() {
+  return document.documentElement.hasAttribute('quick-edit');
+}
+
 /**
  * Builds hero block and prepends to main in a new section.
  * @param {Element} main The container element
@@ -118,16 +128,19 @@ async function loadEager(doc) {
  * @param {Element} doc The container element
  */
 async function loadLazy(doc) {
-  loadHeader(doc.querySelector('header'));
+  // Canvas can replace the body mid-load, so header, main and footer may be gone.
+  const header = doc.querySelector('body > header');
+  if (header) loadHeader(header);
 
   const main = doc.querySelector('main');
-  await loadSections(main);
+  if (main) await loadSections(main);
 
   const { hash } = window.location;
   const element = hash ? doc.getElementById(hash.substring(1)) : false;
   if (hash && element) element.scrollIntoView();
 
-  loadFooter(doc.querySelector('footer'));
+  const footer = doc.querySelector('body > footer');
+  if (footer) loadFooter(footer);
 
   loadCSS(`${window.hlx.codeBasePath}/styles/lazy-styles.css`);
   loadFonts();
@@ -150,10 +163,28 @@ function loadDelayed() {
   // load anything that can be postponed to the latest here
 }
 
-async function loadPage() {
-  await loadEager(document);
-  await loadLazy(document);
+/* One fully awaited path: Canvas calls it again after each body replacement. */
+export async function loadPage(doc = document) {
+  await loadEager(doc);
+  await loadLazy(doc);
   loadDelayed();
+}
+
+/* Load quick-edit ourselves, so preview.da.live serves this file unchanged. */
+if (QUICK_EDIT) {
+  let payload = {};
+  try {
+    const q = params.get('quick-edit');
+    payload = q && q !== 'on' ? JSON.parse(decodeURIComponent(q)) : {};
+  } catch { /* plain flag */ }
+  try {
+    // eslint-disable-next-line import/no-unresolved
+    const { default: loadQuickEdit } = await import('https://da.live/nx/public/plugins/quick-edit/quick-edit.js');
+    await loadQuickEdit(payload, loadPage);
+  } catch (error) {
+    // eslint-disable-next-line no-console
+    console.warn('quick-edit unavailable outside Canvas', error);
+  }
 }
 
 loadPage();
